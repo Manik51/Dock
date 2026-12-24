@@ -1,5 +1,7 @@
 package com.pulsemesh.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -45,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
@@ -98,6 +101,22 @@ fun SettingsSheet(
         }
     }
 
+    fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Point camera at friend's Dock QR")
+            setBeepEnabled(true)
+            setOrientationLocked(false)
+        }
+        qrScannerLauncher.launch(options)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchQrScanner()
+    }
+
     val profileBitmap = remember(userProfile.photoUri) {
         val uriStr = userProfile.photoUri
         if (uriStr.isNullOrBlank()) null
@@ -108,7 +127,7 @@ fun SettingsSheet(
         }.getOrNull()
     }
 
-    val qrPayload = "DOCK|${userProfile.name.ifBlank { "Dock User" }}|${MockMeshData.ownFingerprint}"
+    val qrPayload = "DOCK|${userProfile.name.ifBlank { "Dock User" }}|${userProfile.publicId}"
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -224,13 +243,11 @@ fun SettingsSheet(
                         TactileButton(
                             text = "Scan Friend's QR",
                             onClick = {
-                                val options = ScanOptions().apply {
-                                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                    setPrompt("Point camera at friend's Dock QR")
-                                    setBeepEnabled(true)
-                                    setOrientationLocked(false)
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                    launchQrScanner()
+                                } else {
+                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                 }
-                                qrScannerLauncher.launch(options)
                             },
                             height = 36.dp,
                             backgroundColor = PulseColors.IceCyan,
@@ -367,7 +384,7 @@ fun SettingsSheet(
                         color = Color.White
                     )
                     Text(
-                        text = MockMeshData.ownFingerprint,
+                        text = userProfile.publicId,
                         style = PulseTelemetryType.MetaStrip,
                         color = PulseColors.IceCyan
                     )

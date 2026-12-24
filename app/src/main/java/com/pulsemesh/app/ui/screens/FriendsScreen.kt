@@ -73,6 +73,7 @@ fun FriendsScreen(
     onPairEndpoint: (String) -> Unit = {},
     onOpenNameDrop: () -> Unit,
     onCallPeer: (MeshPeer) -> Unit,
+    onMessagePeer: (MeshPeer) -> Unit = {},
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -199,7 +200,7 @@ fun FriendsScreen(
 
                                     // Connected friends blips with Avatar & Name
                                     peers.forEach { peer ->
-                                        val normDist = (peer.distanceMeters / 500f).coerceIn(0.22f, 0.88f)
+                                        val normDist = if (peer.hasPosition) (peer.distanceMeters / 500f).coerceIn(0.22f, 0.88f) else 0.55f
                                         val rad = (peer.azimuthDeg - 90f) * (PI / 180.0)
                                         val px = c.x + (maxR * normDist * cos(rad)).toFloat()
                                         val py = c.y + (maxR * normDist * sin(rad)).toFloat()
@@ -400,13 +401,20 @@ fun FriendsScreen(
                                     Text(peer.fullName, style = PulseTypography.titleSmall, color = Color.White)
                                 }
                                 Text(
-                                    "${peer.distanceMeters.roundToInt()}m away · ${if (peer.relayVia == null) "Direct" else "Via ${peer.relayVia}"}",
+                                    if (peer.hasPosition) {
+                                        "${peer.distanceMeters.roundToInt()}m away · ${if (peer.relayVia == null) "Direct" else "Via ${peer.relayVia}"}"
+                                    } else {
+                                        "Connected · waiting for friend's GPS"
+                                    },
                                     style = PulseTelemetryType.Badge,
                                     color = PulseColors.TextSecondary
                                 )
                             }
                         }
-                        TactileButton(text = "Call", onClick = { onCallPeer(peer) }, height = 34.dp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TactileButton(text = "Chat", onClick = { onMessagePeer(peer) }, height = 34.dp)
+                            TactileButton(text = "Call", onClick = { onCallPeer(peer) }, height = 34.dp)
+                        }
                     }
                 }
             }
