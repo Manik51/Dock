@@ -1,4 +1,4 @@
-﻿package com.pulsemesh.app.ui
+package com.pulsemesh.app.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -55,6 +55,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import com.pulsemesh.app.location.GeoMath
+import com.pulsemesh.app.location.GpsFix
+import kotlinx.coroutines.isActive
+import com.pulsemesh.app.model.CampfireRoom
 import com.pulsemesh.app.model.ChatMessage
 import com.pulsemesh.app.model.ChatThread
 import com.pulsemesh.app.model.MeshPeer
@@ -89,40 +98,75 @@ fun PulseMeshApp() {
     val context = LocalContext.current
     var meshStarted by remember { mutableStateOf(false) }
 
+    val prefs = remember { context.getSharedPreferences("dock_prefs", Context.MODE_PRIVATE) }
+    // Shared engines are created in MainActivity before this screen composes.
     val meshManager = BlipForegroundService.meshManager
     val gpsTracker = BlipForegroundService.gpsTracker
+    val relayRouter = BlipForegroundService.relayRouter
+    val audioEngine = BlipForegroundService.audioEngine
+    val localStore = BlipForegroundService.localStore
     val pendingNearby by (meshManager?.pendingPairing?.collectAsState() ?: remember { mutableStateOf(null) })
     val endpointsMap by (meshManager?.endpoints?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
-    val gpsFix by (gpsTracker?.fix?.collectAsState() ?: remember { mutableStateOf(com.pulsemesh.app.location.GpsFix()) })
+    val gpsFix by (gpsTracker?.fix?.collectAsState() ?: remember { mutableStateOf(GpsFix()) })
 
     var selectedTab by remember { mutableStateOf(PulseTab.MAP) }
     var peerLocations by remember { mutableStateOf<Map<String, Pair<Double, Double>>>(emptyMap()) }
+    var peerNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
-    val peers = remember(endpointsMap, peerLocations, gpsFix) {
+    val peers = remember(endpointsMap, peerLocations, peerNames, gpsFix) {
         endpointsMap.values.filter { it.isConnected }.map { ep ->
             val loc = peerLocations[ep.endpointId]
+            val dist = if (loc != null && gpsFix.hasRealFix) {
+                GeoMath.distanceMeters(gpsFix.latitude, gpsFix.longitude, loc.first, loc.second)
+            } else 0f
+            val bearing = if (loc != null && gpsFix.hasRealFix) {
+                GeoMath.bearingDeg(gpsFix.latitude, gpsFix.longitude, loc.first, loc.second)
+            } else 0f
+            val displayName = peerNames[ep.endpointId] ?: ep.displayName
             MeshPeer(
                 id = ep.endpointId,
-                callsign = ep.displayName.take(2).uppercase(),
-                fullName = ep.displayName,
-                distanceMeters = 25f,
+                callsign = displayName.take(2).uppercase(),
+                fullName = displayName,
+                distanceMeters = dist,
                 rssiDbm = -52,
-                azimuthDeg = 0f,
-                compassBearing = "N",
+                azimuthDeg = bearing,
+                compassBearing = GeoMath.compassLabel(bearing),
                 hopCount = 1,
                 relayVia = null,
-                latencyMs = 18,
-                latitude = loc?.first ?: (gpsFix.latitude + 0.0004),
-                longitude = loc?.second ?: (gpsFix.longitude + 0.0004),
-                keyFingerprint = ep.authDigits ?: "VERIFIED"
+                latencyMs = 0,
+                latitude = loc?.first ?: gpsFix.latitude,
+                longitude = loc?.second ?: gpsFix.longitude,
+                keyFingerprint = ep.authDigits ?: "VERIFIED",
+                hasPosition = loc != null
             )
         }
     }
     var selectedPeerId by remember { mutableStateOf<String?>(null) }
 
-    var threads by remember { mutableStateOf(MockMeshData.initialThreads) }
+    var threads by remember {
+        mutableStateOf(
+            (localStore?.loadAllThreadMessages() ?: emptyMap()).map { (name, msgs) ->
+                val last = msgs.lastOrNull()
+                ChatThread(
+                    peerId = name,
+                    peerName = name,
+                    callsign = name.take(2).uppercase(),
+                    hopBadge = "DIRECT",
+                    lastPreview = last?.text
+                        ?: last?.voiceDurationSec?.let { "Voice note (0:${it.toString().padStart(2, '0')})" }
+                        ?: "",
+                    timestamp = last?.timestamp ?: "",
+                    unreadCount = 0,
+                    ackLabel = null,
+                    messages = msgs
+                )
+            }
+        )
+    }
     var activeThreadId by remember { mutableStateOf<String?>(null) }
-    var rooms by remember { mutableStateOf(MockMeshData.initialRooms) }
+    var groupVoiceJoined by remember { mutableStateOf(false) }
+    var groupMembers by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var groupTick by remember { mutableStateOf(0L) }
 
     var activeCallPeer by remember { mutableStateOf<MeshPeer?>(null) }
     var isDropInCall by remember { mutableStateOf(false) }
@@ -136,9 +180,170 @@ fun PulseMeshApp() {
     var showNameDrop by remember { mutableStateOf(false) }
     var telemetryToast by remember { mutableStateOf<String?>(null) }
     var userProfile by remember {
+        mutableStateOf(localStore?.loadProfile() ?: UserProfile())
+    }
+    var friendRequests by remember { mutableStateOf(MockMeshData.initialFriendRequests) }
+    var dropInMode by remember {
         mutableStateOf(
-            BlipForegroundService.localStore?.loadProfile() ?: UserProfile()
+            if (prefs.getBoolean("drop_in_allow", false)) DropInConsentMode.ALLOW
+            else DropInConsentMode.QUIET
         )
+    }
+    var pendingQrNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var qrRequestedEndpoints by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Real nearby group voice channel shared over connected peers
+    val rooms = remember(groupVoiceJoined, groupMembers, groupTick) {
+        val activeCount = groupMembers.count { System.currentTimeMillis() - it.value < 16_000L }
+        listOf(
+            CampfireRoom(
+                id = "group_nearby",
+                name = "Nearby Voice Channel",
+                channel = "ALL",
+                participantCount = activeCount + if (groupVoiceJoined) 1 else 0,
+                hopRadius = 1,
+                isJoined = groupVoiceJoined,
+                activeSpeaker = null,
+                meterLevels = MockMeshData.sampleWaveform
+            )
+        )
+    }
+
+    fun nowTime(): String =
+        java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date())
+
+    fun toast(msg: String) {
+        telemetryToast = msg
+    }
+
+    fun nameFor(endpointId: String): String =
+        peerNames[endpointId]
+            ?: endpointsMap[endpointId]?.displayName?.removeSuffix(" · Dock")?.removeSuffix(" · BLIP")
+            ?: "Dock Friend"
+
+    fun openThreadFor(name: String) {
+        if (threads.none { it.peerId == name }) {
+            threads = threads + ChatThread(
+                peerId = name,
+                peerName = name,
+                callsign = name.take(2).uppercase(),
+                hopBadge = "DIRECT",
+                lastPreview = "Connected offline",
+                timestamp = nowTime(),
+                unreadCount = 0,
+                ackLabel = null,
+                messages = emptyList()
+            )
+        }
+        activeThreadId = name
+        selectedTab = PulseTab.CHATS
+    }
+
+    fun appendIncoming(name: String, msg: ChatMessage) {
+        val isOpen = selectedTab == PulseTab.CHATS && activeThreadId == name
+        val preview = msg.text
+            ?: msg.voiceDurationSec?.let { "Voice note (0:${it.toString().padStart(2, '0')})" }
+            ?: "[File]"
+        val existing = threads.firstOrNull { it.peerId == name }
+        threads = if (existing != null) {
+            if (existing.messages.any { it.id == msg.id }) threads
+            else threads.map { t ->
+                if (t.peerId == name) t.copy(
+                    lastPreview = preview,
+                    timestamp = msg.timestamp,
+                    unreadCount = if (isOpen) 0 else t.unreadCount + 1,
+                    messages = t.messages + msg
+                ) else t
+            }
+        } else {
+            threads + ChatThread(
+                peerId = name,
+                peerName = name,
+                callsign = name.take(2).uppercase(),
+                hopBadge = "DIRECT",
+                lastPreview = preview,
+                timestamp = msg.timestamp,
+                unreadCount = if (isOpen) 0 else 1,
+                ackLabel = null,
+                messages = listOf(msg)
+            )
+        }
+    }
+
+    fun sendChatMessage(threadId: String, text: String) {
+        val connected = meshManager?.hasConnectedPeer() == true
+        val router = relayRouter
+        val env = router?.createEnvelope("CHAT", userProfile.name.ifBlank { "Dock User" }, text, ttl = 4)
+        val msg = ChatMessage(
+            id = env?.id ?: "msg_${System.currentTimeMillis()}",
+            senderId = MockMeshData.ownCallsign,
+            text = text,
+            timestamp = nowTime(),
+            deliveryState = if (env != null && connected) "Sending..." else "Not sent · No friend connected"
+        )
+        localStore?.saveMessage(threadId, msg)
+        if (env != null && router != null && connected) {
+            meshManager?.broadcastPacket("RELAY", router.encode(env))
+        } else {
+            toast("No friend connected. Pair a nearby device first.")
+        }
+        threads = threads.map { t ->
+            if (t.peerId == threadId) t.copy(
+                lastPreview = text,
+                timestamp = msg.timestamp,
+                ackLabel = if (connected) "ACK" else null,
+                messages = t.messages + msg
+            ) else t
+        }
+    }
+
+    fun sendVoiceNoteFile(threadId: String, file: java.io.File, durationSec: Int) {
+        val connected = meshManager?.hasConnectedPeer() == true
+        val msg = ChatMessage(
+            id = "vn_${System.currentTimeMillis()}",
+            senderId = MockMeshData.ownCallsign,
+            voiceDurationSec = durationSec,
+            voiceWaveform = MockMeshData.sampleWaveform,
+            timestamp = nowTime(),
+            deliveryState = if (connected) "Sending..." else "Not sent · No friend connected",
+            voiceFilePath = file.absolutePath
+        )
+        localStore?.saveMessage(threadId, msg)
+        threads = threads.map { t ->
+            if (t.peerId == threadId) t.copy(
+                lastPreview = "Voice note (0:${durationSec.toString().padStart(2, '0')})",
+                timestamp = msg.timestamp,
+                ackLabel = if (connected) "ACK" else null,
+                messages = t.messages + msg
+            ) else t
+        }
+        if (!connected) {
+            toast("No friend connected. Voice note saved on this phone only.")
+            return
+        }
+        val pfd = runCatching {
+            android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }.getOrNull()
+        if (pfd != null) {
+            val fileName = "voice_note_${durationSec}s_${System.currentTimeMillis()}.wav"
+            val sent = meshManager?.sendMediaFile(pfd, fileName, file.length()) ?: false
+            if (!sent) runCatching { pfd.close() }
+        }
+    }
+
+    fun startCall(peer: MeshPeer, dropIn: Boolean) {
+        if (activeCallPeer != null) return
+        if (groupVoiceJoined) groupVoiceJoined = false
+        isDropInCall = dropIn
+        activeCallPeer = peer
+        meshManager?.sendPacket(peer.id, "CALL_INVITE", userProfile.name.ifBlank { "Dock User" })
+    }
+
+    fun endCall() {
+        activeCallPeer?.let {
+            meshManager?.sendPacket(it.id, "CALL_END", userProfile.name.ifBlank { "Dock User" })
+        }
+        activeCallPeer = null
     }
 
     LaunchedEffect(Unit) {
@@ -149,76 +354,189 @@ fun PulseMeshApp() {
         }
     }
 
-    // Periodically share our live offline GPS with connected peers
     LaunchedEffect(meshStarted) {
         if (meshStarted) {
-            BlipForegroundService.gpsTracker?.start()
-        }
-    }
-    LaunchedEffect(meshStarted, gpsFix) {
-        if (meshStarted) {
-            BlipForegroundService.meshManager?.broadcastPacket(
-                "GPS",
-                "${gpsFix.latitude},${gpsFix.longitude}"
-            )
+            gpsTracker?.start()
+            meshManager?.setIdentity(userProfile.name)
         }
     }
 
-    // Receive real incoming CHAT / SOS / GPS / FILE packets from connected peers
+    // Share live GPS with connected peers every 3 seconds
     LaunchedEffect(meshStarted) {
-        if (meshStarted) {
-            BlipForegroundService.meshManager?.incomingPackets?.collect { pkt ->
-                when (pkt.type) {
-                    "GPS" -> {
-                        val coords = pkt.body.split(",")
-                        val lat = coords.getOrNull(0)?.toDoubleOrNull()
-                        val lng = coords.getOrNull(1)?.toDoubleOrNull()
-                        if (lat != null && lng != null) {
-                            peerLocations = peerLocations + (pkt.fromEndpointId to (lat to lng))
-                        }
+        if (!meshStarted) return@LaunchedEffect
+        while (isActive) {
+            val fix = gpsTracker?.fix?.value
+            if (fix != null && fix.hasRealFix && meshManager?.hasConnectedPeer() == true) {
+                meshManager?.broadcastPacket(
+                    "GPS",
+                    "${fix.latitude}|${fix.longitude}|${userProfile.name.ifBlank { "Dock User" }}"
+                )
+            }
+            delay(3000)
+        }
+    }
+
+    // Keep the group member list fresh
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(4000)
+            val now = System.currentTimeMillis()
+            groupMembers = groupMembers.filterValues { now - it < 16_000L }
+            groupTick = now
+        }
+    }
+
+    // Join / leave the nearby group voice channel
+    LaunchedEffect(groupVoiceJoined) {
+        val myName = userProfile.name.ifBlank { "Dock User" }
+        if (!groupVoiceJoined) return@LaunchedEffect
+        audioEngine?.activeCall = true
+        audioEngine?.loudspeakerAllowed = true
+        audioEngine?.setSpeakerphone(true)
+        audioEngine?.startTransmitting(this) { b64 ->
+            meshManager?.broadcastPacket("VOICE", b64)
+        }
+        try {
+            while (isActive) {
+                meshManager?.broadcastPacket("ROOM_JOIN", myName)
+                delay(5000)
+            }
+        } finally {
+            audioEngine?.stopTransmitting()
+            audioEngine?.exitCallAudio()
+            meshManager?.broadcastPacket("ROOM_LEAVE", myName)
+        }
+    }
+
+    // Auto pair with a friend whose QR code was scanned
+    LaunchedEffect(endpointsMap, pendingQrNames) {
+        if (pendingQrNames.isEmpty()) return@LaunchedEffect
+        endpointsMap.values.forEach { ep ->
+            if (!ep.isConnected && ep.endpointId !in qrRequestedEndpoints) {
+                val matched = pendingQrNames.any { n -> ep.displayName.contains(n, ignoreCase = true) }
+                if (matched) {
+                    qrRequestedEndpoints = qrRequestedEndpoints + ep.endpointId
+                    meshManager?.requestPair(ep.endpointId)
+                    toast("Pairing with ${ep.displayName}...")
+                }
+            }
+        }
+    }
+
+    // Receive real mesh packets from connected and relayed peers
+    LaunchedEffect(meshStarted) {
+        if (!meshStarted) return@LaunchedEffect
+        meshManager?.incomingPackets?.collect { pkt ->
+            when (pkt.type) {
+                "HELLO" -> {
+                    val n = pkt.body.split("|").firstOrNull()?.trim().orEmpty()
+                    if (n.isNotEmpty()) peerNames = peerNames + (pkt.fromEndpointId to n)
+                }
+                "GPS" -> {
+                    val parts = pkt.body.split("|")
+                    val lat = parts.getOrNull(0)?.toDoubleOrNull()
+                    val lng = parts.getOrNull(1)?.toDoubleOrNull()
+                    if (lat != null && lng != null) {
+                        peerLocations = peerLocations + (pkt.fromEndpointId to (lat to lng))
+                        val n = parts.getOrNull(2)?.trim().orEmpty()
+                        if (n.isNotEmpty()) peerNames = peerNames + (pkt.fromEndpointId to n)
                     }
-                    "RELAY" -> {
-                        val env = BlipForegroundService.relayRouter?.decode(pkt.body)
-                        if (env != null && (env.type == "CHAT" || env.type == "SOS")) {
-                            val incoming = ChatMessage(
-                                id = env.id,
-                                senderId = pkt.fromEndpointId,
-                                text = if (env.type == "SOS") "[SOS] ${env.payload}" else env.payload,
-                                timestamp = "Now",
-                                deliveryState = "Received Offline"
-                            )
-                            BlipForegroundService.localStore?.saveMessage(pkt.fromEndpointId, incoming)
-                            val existing = threads.firstOrNull { it.peerId == pkt.fromEndpointId }
-                            threads = if (existing != null) {
-                                threads.map { t ->
-                                    if (t.peerId == pkt.fromEndpointId) {
-                                        t.copy(
-                                            lastPreview = incoming.text.orEmpty(),
-                                            unreadCount = t.unreadCount + 1,
-                                            messages = t.messages + incoming
-                                        )
-                                    } else t
-                                }
-                            } else {
-                                threads + ChatThread(
-                                    peerId = pkt.fromEndpointId,
-                                    peerName = env.senderName,
-                                    callsign = env.senderName.take(2).uppercase(),
-                                    hopBadge = "Direct",
-                                    lastPreview = incoming.text.orEmpty(),
-                                    timestamp = "Now",
-                                    unreadCount = 1,
-                                    ackLabel = null,
-                                    messages = listOf(incoming)
-                                )
-                            }
-                            if (env.type == "SOS") {
-                                telemetryToast = "SOS from ${env.senderName}: ${env.payload}"
-                            }
-                        }
+                }
+                "ACK" -> {
+                    val envId = pkt.body.trim()
+                    localStore?.markDelivered(envId)
+                    threads = threads.map { t ->
+                        t.copy(messages = t.messages.map { m ->
+                            if (m.id == envId) m.copy(deliveryState = "Delivered") else m
+                        })
                     }
-                    "FILE_RECEIVED" -> {
-                        telemetryToast = "Offline file received!"
+                }
+                "BUZZ" -> {
+                    val from = pkt.body.ifBlank { nameFor(pkt.fromEndpointId) }
+                    vibrateDevice(context)
+                    toast("$from is ringing you")
+                }
+                "CALL_INVITE" -> {
+                    if (activeCallPeer == null) {
+                        val fromName = pkt.body.ifBlank { nameFor(pkt.fromEndpointId) }
+                        val ep = peers.firstOrNull { it.id == pkt.fromEndpointId } ?: MeshPeer(
+                            id = pkt.fromEndpointId,
+                            callsign = fromName.take(2).uppercase(),
+                            fullName = fromName,
+                            distanceMeters = 0f,
+                            rssiDbm = -52,
+                            azimuthDeg = 0f,
+                            compassBearing = "N",
+                            hopCount = 1,
+                            relayVia = null,
+                            latencyMs = 0,
+                            keyFingerprint = "VERIFIED"
+                        )
+                        activeCallPeer = ep
+                        isDropInCall = true
+                        toast("Incoming walkie call from $fromName")
+                    }
+                }
+                "CALL_END" -> {
+                    if (activeCallPeer?.id == pkt.fromEndpointId) activeCallPeer = null
+                }
+                "ROOM_JOIN" -> {
+                    val member = pkt.body.trim()
+                    if (member.isNotEmpty() && member != userProfile.name) {
+                        groupMembers = groupMembers + (member to System.currentTimeMillis())
+                    }
+                }
+                "ROOM_LEAVE" -> {
+                    val member = pkt.body.trim()
+                    if (member.isNotEmpty()) groupMembers = groupMembers - member
+                }
+                "FILE_RECEIVED" -> {
+                    val parts = pkt.body.split("|", limit = 2)
+                    val fileName = parts.getOrNull(0) ?: "file"
+                    val path = parts.getOrNull(1)
+                    if (fileName.startsWith("voice_note_") && path != null) {
+                        val dur = fileName.removePrefix("voice_note_").substringBefore("s").toIntOrNull() ?: 1
+                        val sender = nameFor(pkt.fromEndpointId)
+                        val msg = ChatMessage(
+                            id = "v_${System.nanoTime()}",
+                            senderId = sender,
+                            voiceDurationSec = dur,
+                            voiceWaveform = MockMeshData.sampleWaveform,
+                            timestamp = nowTime(),
+                            deliveryState = "Received",
+                            voiceFilePath = path
+                        )
+                        localStore?.saveMessage(sender, msg)
+                        appendIncoming(sender, msg)
+                        toast("Voice note from $sender")
+                    } else {
+                        toast("File received: $fileName")
+                    }
+                }
+                "RELAY" -> {
+                    val router = relayRouter ?: return@collect
+                    val processed = router.shouldProcessAndRelay(pkt.body) ?: return@collect
+                    val env = processed.first
+                    val nextHop = processed.second
+                    if (nextHop != null && meshManager?.hasConnectedPeer() == true) {
+                        meshManager?.broadcastPacket("RELAY", router.encode(nextHop))
+                    }
+                    if (env.type == "CHAT" || env.type == "SOS") {
+                        val senderName = env.senderName.ifBlank { nameFor(pkt.fromEndpointId) }
+                        val incoming = ChatMessage(
+                            id = env.id,
+                            senderId = senderName,
+                            text = if (env.type == "SOS") "[SOS] ${env.payload}" else env.payload,
+                            timestamp = nowTime(),
+                            deliveryState = "Received"
+                        )
+                        localStore?.saveMessage(senderName, incoming)
+                        appendIncoming(senderName, incoming)
+                        meshManager?.broadcastPacket("ACK", env.id)
+                        if (env.type == "SOS") {
+                            vibrateDevice(context)
+                            toast("SOS from $senderName: ${env.payload}")
+                        }
                     }
                 }
             }
@@ -233,8 +551,34 @@ fun PulseMeshApp() {
             }
         }
     }
-    var friendRequests by remember { mutableStateOf(MockMeshData.initialFriendRequests) }
-    var dropInMode by remember { mutableStateOf(DropInConsentMode.QUIET) }
+
+    // SOS loop: broadcast live coordinates every 10 seconds while armed
+    LaunchedEffect(isSosArmed) {
+        if (!isSosArmed) return@LaunchedEffect
+        while (isActive) {
+            val fix = gpsTracker?.fix?.value
+            val loc = if (fix != null && fix.hasRealFix) {
+                String.format(
+                    java.util.Locale.US,
+                    "%.5f,%.5f (±%dm)",
+                    fix.latitude,
+                    fix.longitude,
+                    fix.accuracyMeters.toInt()
+                )
+            } else "location not ready"
+            val router = relayRouter
+            val env = router?.createEnvelope(
+                "SOS",
+                userProfile.name.ifBlank { "Dock User" },
+                "SOS! I need help. My location: $loc",
+                ttl = 4
+            )
+            if (env != null && router != null && meshManager?.hasConnectedPeer() == true) {
+                meshManager?.broadcastPacket("RELAY", router.encode(env))
+            }
+            delay(10_000)
+        }
+    }
 
     LaunchedEffect(telemetryToast) {
         if (telemetryToast != null) {
@@ -275,31 +619,10 @@ fun PulseMeshApp() {
                             selectedPeerId = selectedPeerId,
                             gpsFix = gpsFix,
                             onSelectPeer = { selectedPeerId = it.id },
-                            onCallPeer = { peer ->
-                                isDropInCall = false
-                                activeCallPeer = peer
-                            },
+                            onCallPeer = { peer -> startCall(peer, false) },
                             onMessagePeer = { peer ->
                                 selectedPeerId = peer.id
-                                activeThreadId = peer.id
-                                if (threads.none { it.peerId == peer.id }) {
-                                    threads = threads + ChatThread(
-                                        peerId = peer.id,
-                                        peerName = peer.fullName,
-                                        callsign = peer.callsign,
-                                        hopBadge = "Direct",
-                                        lastPreview = "Connected offline",
-                                        timestamp = "Now",
-                                        unreadCount = 0,
-                                        ackLabel = null,
-                                        messages = emptyList()
-                                    )
-                                } else {
-                                    threads = threads.map {
-                                        if (it.peerId == peer.id) it.copy(unreadCount = 0) else it
-                                    }
-                                }
-                                selectedTab = PulseTab.CHATS
+                                openThreadFor(peer.fullName)
                             },
                             onOpenSettings = { showSettings = true },
                             onOpenMenu = { showWaveMenu = true },
@@ -313,25 +636,24 @@ fun PulseMeshApp() {
                             dropInMode = dropInMode,
                             onChangeDropInMode = {
                                 dropInMode = it
-                                BlipForegroundService.audioEngine?.loudspeakerAllowed = (it == DropInConsentMode.ALLOW)
+                                audioEngine?.loudspeakerAllowed = (it == DropInConsentMode.ALLOW)
+                                prefs.edit().putBoolean("drop_in_allow", it == DropInConsentMode.ALLOW).apply()
                             },
                             onAcceptRequest = { reqId ->
                                 friendRequests = friendRequests.filterNot { it.id == reqId }
-                                telemetryToast = "Friend added safely"
+                                toast("Friend added safely")
                             },
                             onRejectRequest = { reqId ->
                                 friendRequests = friendRequests.filterNot { it.id == reqId }
-                                telemetryToast = "Request declined"
+                                toast("Request declined")
                             },
                             onPairEndpoint = { epId ->
                                 meshManager?.requestPair(epId)
-                                telemetryToast = "Sending pair request..."
+                                toast("Pairing request sent...")
                             },
                             onOpenNameDrop = { showNameDrop = true },
-                            onCallPeer = { peer ->
-                                isDropInCall = false
-                                activeCallPeer = peer
-                            },
+                            onCallPeer = { peer -> startCall(peer, false) },
+                            onMessagePeer = { peer -> openThreadFor(peer.fullName) },
                             onOpenSettings = { showSettings = true }
                         )
 
@@ -348,77 +670,29 @@ fun PulseMeshApp() {
                                     }
                                 }
                             },
-                            onSendMessage = { threadId, text ->
-                                val newMsg = ChatMessage(
-                                    id = "msg_${System.currentTimeMillis()}",
-                                    senderId = MockMeshData.ownCallsign,
-                                    text = text,
-                                    timestamp = "10:53",
-                                    deliveryState = "CRYPT -> HOP 1 -> ACK 18ms"
-                                )
-                                BlipForegroundService.localStore?.saveMessage(threadId, newMsg)
-                                val router = BlipForegroundService.relayRouter
-                                if (router != null) {
-                                    val env = router.createEnvelope("CHAT", "Manik Shil", text, ttl = 4)
-                                    BlipForegroundService.meshManager?.broadcastPacket("RELAY", router.encode(env))
-                                }
-                                threads = threads.map { t ->
-                                    if (t.peerId == threadId) {
-                                        t.copy(
-                                            lastPreview = text,
-                                            timestamp = "10:53",
-                                            ackLabel = "ACK",
-                                            messages = t.messages + newMsg
-                                        )
-                                    } else {
-                                        t
-                                    }
-                                }
+                            onSendMessage = { threadId, text -> sendChatMessage(threadId, text) },
+                            onSendVoiceNote = { threadId, file, durationSec ->
+                                sendVoiceNoteFile(threadId, file, durationSec)
                             },
-                            onSendVoiceNote = { threadId, durationSec ->
-                                val newVoice = ChatMessage(
-                                    id = "vn_${System.currentTimeMillis()}",
-                                    senderId = MockMeshData.ownCallsign,
-                                    voiceDurationSec = durationSec,
-                                    voiceWaveform = MockMeshData.sampleWaveform,
-                                    timestamp = "10:53",
-                                    deliveryState = "OPUS 16KBPS -> HOP 1 -> ACK 21ms"
-                                )
-                                threads = threads.map { t ->
-                                    if (t.peerId == threadId) {
-                                        t.copy(
-                                            lastPreview = "Voice note (0:${durationSec.toString().padStart(2, '0')})",
-                                            timestamp = "10:53",
-                                            ackLabel = "ACK",
-                                            messages = t.messages + newVoice
-                                        )
-                                    } else {
-                                        t
-                                    }
-                                }
-                            },
-                            onToggleJoinRoom = { roomId ->
-                                rooms = rooms.map { r ->
-                                    if (r.id == roomId) {
-                                        val joining = !r.isJoined
-                                        r.copy(
-                                            isJoined = joining,
-                                            participantCount = if (joining) r.participantCount + 1 else (r.participantCount - 1).coerceAtLeast(1)
-                                        )
-                                    } else {
-                                        r
-                                    }
+                            onToggleJoinRoom = { _ ->
+                                if (activeCallPeer != null) {
+                                    toast("End the active call first")
+                                } else {
+                                    groupVoiceJoined = !groupVoiceJoined
+                                    toast(if (groupVoiceJoined) "Joined Nearby Voice Channel" else "Left voice channel")
                                 }
                             },
                             onCallPeer = { peer ->
-                                isDropInCall = false
-                                activeCallPeer = peer
+                                val target = peers.firstOrNull { it.fullName == peer.fullName || it.id == peer.id } ?: peer
+                                startCall(target, false)
                             },
                             onBuzzPeer = { peer ->
-                                telemetryToast = "Ringing ${peer.fullName}..."
+                                meshManager?.broadcastPacket("BUZZ", userProfile.name.ifBlank { "Dock User" })
+                                toast("Ringing ${peer.fullName}...")
                             },
                             onOpenSettings = { showSettings = true },
-                            onFindFriends = { selectedTab = PulseTab.RADAR }
+                            onFindFriends = { selectedTab = PulseTab.RADAR },
+                            onNotice = { toast(it) }
                         )
 
                         PulseTab.SOS -> SosScreen(
@@ -426,13 +700,13 @@ fun PulseMeshApp() {
                             isSosArmed = isSosArmed,
                             onSetSosArmed = { armed ->
                                 isSosArmed = armed
-                                telemetryToast = if (armed) {
-                                    "SOS Active - Sending your location to nearby friends"
-                                } else {
-                                    "SOS Stopped"
-                                }
+                                toast(
+                                    if (armed) "SOS Active - Sending your location to nearby friends"
+                                    else "SOS Stopped"
+                                )
                             },
-                            onOpenSettings = { showSettings = true }
+                            onOpenSettings = { showSettings = true },
+                            gpsFix = gpsFix
                         )
                     }
                 }
@@ -459,7 +733,7 @@ fun PulseMeshApp() {
                 VoiceCallOverlay(
                     peer = peer,
                     isDropIn = isDropInCall,
-                    onEndCall = { activeCallPeer = null }
+                    onEndCall = { endCall() }
                 )
             }
         }
@@ -470,7 +744,11 @@ fun PulseMeshApp() {
                 userProfile = userProfile,
                 friendRequests = friendRequests,
                 dropInMode = dropInMode,
-                onChangeDropInMode = { dropInMode = it },
+                onChangeDropInMode = {
+                    dropInMode = it
+                    audioEngine?.loudspeakerAllowed = (it == DropInConsentMode.ALLOW)
+                    prefs.edit().putBoolean("drop_in_allow", it == DropInConsentMode.ALLOW).apply()
+                },
                 onAcceptRequest = { reqId ->
                     friendRequests = friendRequests.filterNot { it.id == reqId }
                     telemetryToast = "Friend added safely"
@@ -482,11 +760,18 @@ fun PulseMeshApp() {
                 onUpdatePhotoUri = { uriStr ->
                     val updated = userProfile.copy(photoUri = uriStr)
                     userProfile = updated
-                    BlipForegroundService.localStore?.saveProfile(updated)
+                    localStore?.saveProfile(updated)
                     telemetryToast = "Profile photo updated"
                 },
                 onQrScanned = { scanned ->
-                    telemetryToast = "Scanned Friend QR: $scanned"
+                    val parts = scanned.split("|")
+                    val scannedName = if (parts.size >= 2 && parts[0] == "DOCK") parts[1].trim() else scanned.trim()
+                    if (scannedName.isNotEmpty()) {
+                        pendingQrNames = (pendingQrNames + scannedName).distinct()
+                        telemetryToast = "Friend QR scanned: $scannedName · keep phones close to pair"
+                    } else {
+                        telemetryToast = "Unknown QR code"
+                    }
                     showSettings = false
                     selectedTab = PulseTab.RADAR
                     meshManager?.restartScan()
@@ -573,7 +858,9 @@ fun PulseMeshApp() {
                 initialProfile = userProfile,
                 onComplete = { saved ->
                     userProfile = saved
-                    BlipForegroundService.localStore?.saveProfile(saved)
+                    localStore?.saveProfile(saved)
+                    meshManager?.setIdentity(saved.name)
+                    if (meshStarted) meshManager?.restartScan()
                     showLogin = false
                 }
             )
@@ -749,6 +1036,13 @@ private fun DockLoginOverlay(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (name.isEmpty()) {
+                        Text(
+                            "Your name",
+                            style = com.pulsemesh.app.ui.theme.PulseTypography.bodyLarge,
+                            color = PulseColors.TextMuted
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -759,19 +1053,26 @@ private fun DockLoginOverlay(
                 ) {
                     androidx.compose.foundation.text.BasicTextField(
                         value = age,
-                        onValueChange = { age = it },
+                        onValueChange = { input -> age = input.filter { it.isDigit() }.take(3) },
                         textStyle = com.pulsemesh.app.ui.theme.PulseTypography.bodyLarge.copy(color = Color.White),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (age.isEmpty()) {
+                        Text(
+                            "Age",
+                            style = com.pulsemesh.app.ui.theme.PulseTypography.bodyLarge,
+                            color = PulseColors.TextMuted
+                        )
+                    }
                 }
                 TactileButton(
                     text = "Continue to Dock",
                     onClick = {
                         onComplete(
                             initialProfile.copy(
-                                name = name.ifBlank { "Manik Shil" },
-                                age = age.ifBlank { "22" },
+                                name = name.trim(),
+                                age = age.trim(),
                                 isLocked = true
                             )
                         )
@@ -779,7 +1080,8 @@ private fun DockLoginOverlay(
                     modifier = Modifier.fillMaxWidth(),
                     height = 48.dp,
                     backgroundColor = PulseColors.IceCyan,
-                    contentColor = Color.White
+                    contentColor = Color.White,
+                    enabled = name.isNotBlank() && age.isNotBlank()
                 )
             }
         }
@@ -1035,7 +1337,7 @@ private fun PreviewRadarScreen() {
 @Preview(showBackground = true, backgroundColor = 0xFF09090B, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewChatsScreen() {
-    PulseMeshTheme { ChatsScreen(MockMeshData.initialThreads, MockMeshData.initialRooms, MockMeshData.peers, "rd", {}, {_,_->}, {_,_->}, {}, {}, {}, {}) }
+    PulseMeshTheme { ChatsScreen(MockMeshData.initialThreads, MockMeshData.initialRooms, MockMeshData.peers, "rd", {}, {_,_->}, {_,_,_->}, {}, {}, {}, {}) }
 }
 
 @Preview(showBackground = true, backgroundColor = 0xFF09090B, widthDp = 390, heightDp = 844)
@@ -1053,5 +1355,22 @@ private fun PreviewVoiceCallOverlay() {
 @Preview(showBackground = true, backgroundColor = 0xFF09090B, widthDp = 390, heightDp = 844)
 @Composable
 private fun PreviewSosScreen() {
-    PulseMeshTheme { SosScreen(MockMeshData.peers, false, {}, {}) }
+    PulseMeshTheme { SosScreen(MockMeshData.peers, false, {}, {}, gpsFix = GpsFix()) }
+}
+
+private fun vibrateDevice(context: Context) {
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            vm?.defaultVibrator?.vibrate(
+                VibrationEffect.createOneShot(300, VibrationEffect.DEFAULT_AMPLITUDE)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val v = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            @Suppress("DEPRECATION")
+            v?.vibrate(300)
+        }
+    } catch (_: Exception) {
+    }
 }
