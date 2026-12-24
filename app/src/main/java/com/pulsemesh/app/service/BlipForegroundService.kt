@@ -28,6 +28,10 @@ import kotlinx.coroutines.launch
 /**
  * Always-on foreground service keeping BLE/Wi-Fi Direct mesh,
  * Proximity Bump, Multi-Hop Relay, Offline GPS, and Background Loudspeaker alive.
+ *
+ * The mesh engines are shared singletons. They are created by [init] before the
+ * UI composes (MainActivity) and reused by the service, so every screen always
+ * talks to the same live objects.
  */
 class BlipForegroundService : Service() {
 
@@ -61,6 +65,24 @@ class BlipForegroundService : Service() {
         var localStore: DockLocalStore? = null
             private set
 
+        /** Creates the shared engines once. Safe to call from Activity and Service. */
+        @Synchronized
+        fun init(context: Context) {
+            val app = context.applicationContext
+            if (localStore == null) localStore = DockLocalStore(app)
+            if (meshManager == null) meshManager = NearbyMeshManager(app)
+            if (gpsTracker == null) gpsTracker = OfflineGpsTracker(app)
+            if (audioEngine == null) audioEngine = OfflineAudioEngine(app)
+            if (relayRouter == null) relayRouter = MeshRelayRouter()
+            if (bumpDetector == null) bumpDetector = ProximityBumpDetector(app)
+
+            val profileName = localStore?.loadProfile()?.name.orEmpty()
+            meshManager?.setIdentity(profileName)
+            audioEngine?.loudspeakerAllowed = app
+                .getSharedPreferences("dock_prefs", Context.MODE_PRIVATE)
+                .getBoolean("drop_in_allow", false)
+        }
+
         fun start(context: Context) {
             val intent = Intent(context, BlipForegroundService::class.java).apply {
                 action = ACTION_START
@@ -85,25 +107,15 @@ class BlipForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        if (meshManager == null) meshManager = NearbyMeshManager(applicationContext)
-        if (gpsTracker == null) gpsTracker = OfflineGpsTracker(applicationContext)
-        if (audioEngine == null) audioEngine = OfflineAudioEngine(applicationContext)
-        if (relayRouter == null) relayRouter = MeshRelayRouter()
-        if (bumpDetector == null) bumpDetector = ProximityBumpDetector(applicationContext)
-        if (localStore == null) localStore = DockLocalStore(applicationContext)
+        init(applicationContext)
 
-        // Listen for incoming offline packets (Live Loudspeaker Audio + Multi-Hop Relay)
+        // Play incoming offline voice frames (walkie-talkie loudspeaker / active call).
+        // Relay chat and SOS packets are handled in one place by the UI collector so
+        // deduplication never consumes a packet twice.
         serviceScope.launch {
             meshManager?.incomingPackets?.collect { pkt ->
-                when (pkt.type) {
-                    "VOICE" -> audioEngine?.playIncomingFrame(pkt.body, forceSpeaker = true)
-                    "RELAY" -> {
-                        val processed = relayRouter?.shouldProcessAndRelay(pkt.body)
-                        val nextHop = processed?.second
-                        if (nextHop != null) {
-                            meshManager?.broadcastPacket("RELAY", relayRouter!!.encode(nextHop))
-                        }
-                    }
+                if (pkt.type == "VOICE") {
+                    audioEngine?.playIncomingFrame(pkt.body)
                 }
             }
         }
@@ -172,9 +184,9 @@ class BlipForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_blip_launcher)
-            .setContentTitle("Dock · Zero-Network Mesh Active")
-            .setContentText("Ready for offline voice, loudspeaker & disaster SOS")
+            .setSmallIcon(R.drawable.ic_stat_dock)
+            .setContentTitle("Dock · Offline Mesh Active")
+            .setContentText("Ready for offline voice, chat & SOS")
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()

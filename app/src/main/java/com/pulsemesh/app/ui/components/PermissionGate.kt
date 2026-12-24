@@ -19,7 +19,6 @@ import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
 import com.pulsemesh.app.service.BlipForegroundService
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -45,17 +44,13 @@ import com.pulsemesh.app.ui.theme.PulseColors
 import com.pulsemesh.app.ui.theme.PulseTelemetryType
 import com.pulsemesh.app.ui.theme.PulseTypography
 
+/** Only the permissions the mesh really needs. Nothing extra blocks startup. */
 fun requiredMeshPermissions(): Array<String> {
     val list = mutableListOf(
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.ACCESS_COARSE_LOCATION,
-        Manifest.permission.RECORD_AUDIO,
-        Manifest.permission.CAMERA
+        Manifest.permission.RECORD_AUDIO
     )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        list += Manifest.permission.ACTIVITY_RECOGNITION
-    }
-    list += Manifest.permission.BODY_SENSORS
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         list += Manifest.permission.BLUETOOTH_SCAN
         list += Manifest.permission.BLUETOOTH_ADVERTISE
@@ -63,15 +58,15 @@ fun requiredMeshPermissions(): Array<String> {
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         list += Manifest.permission.NEARBY_WIFI_DEVICES
-        list += Manifest.permission.POST_NOTIFICATIONS
-        list += Manifest.permission.READ_MEDIA_IMAGES
-        list += Manifest.permission.READ_MEDIA_VIDEO
-        list += Manifest.permission.READ_MEDIA_AUDIO
-    } else {
-        list += Manifest.permission.READ_EXTERNAL_STORAGE
     }
     return list.toTypedArray()
 }
+
+/** Nice-to-have permissions: requested together, but denial does not block the mesh. */
+fun optionalMeshPermissions(): List<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        listOf(Manifest.permission.POST_NOTIFICATIONS)
+    } else emptyList()
 
 fun hasAllMeshPermissions(context: Context): Boolean =
     requiredMeshPermissions().all {
@@ -85,6 +80,7 @@ fun MeshPermissionGate(
 ) {
     val context = LocalContext.current
     var granted by remember { mutableStateOf(hasAllMeshPermissions(context)) }
+    var askedOnce by remember { mutableStateOf(false) }
 
     val btEnableLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -104,8 +100,8 @@ fun MeshPermissionGate(
 
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        granted = results.values.all { it } || hasAllMeshPermissions(context)
+    ) { _ ->
+        granted = hasAllMeshPermissions(context)
         if (granted) {
             onPermissionsGranted()
         }
@@ -166,7 +162,7 @@ fun MeshPermissionGate(
             ) {
                 Column(
                     modifier = Modifier.padding(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         text = "ENABLE OFFLINE MESH",
@@ -174,24 +170,49 @@ fun MeshPermissionGate(
                         color = PulseColors.IceCyan
                     )
                     Text(
-                        text = "Allow Bluetooth, Wi-Fi, GPS & Mic",
+                        text = "Allow Nearby, GPS & Mic",
                         style = PulseTypography.headlineMedium,
                         color = Color.White
                     )
                     Text(
-                        text = "Dock uses Bluetooth & Wi-Fi Direct to connect with nearby friends without SIM or internet, GPS for your live map dot, and Mic for live loudspeaker walkie-talkie.",
+                        text = "Dock uses Bluetooth & Wi-Fi Direct to connect with nearby friends without SIM or internet, GPS for your live map dot, and Mic for live voice calls and voice notes.",
                         style = PulseTypography.bodyMedium,
                         color = PulseColors.TextSecondary
                     )
+                    if (askedOnce && !granted) {
+                        Text(
+                            text = "Some permissions were denied. Allow them in phone settings to start the mesh.",
+                            style = PulseTypography.bodyMedium,
+                            color = PulseColors.Amber
+                        )
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                     TactileButton(
                         text = "Allow & Start Mesh",
-                        onClick = { launcher.launch(requiredMeshPermissions()) },
+                        onClick = {
+                            askedOnce = true
+                            val all = requiredMeshPermissions().toList() + optionalMeshPermissions()
+                            launcher.launch(all.toTypedArray())
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         height = 48.dp,
                         backgroundColor = PulseColors.IceCyan,
                         contentColor = PulseColors.ObsidianBg,
                         borderColor = Color.White
+                    )
+                    TactileButton(
+                        text = "Open App Settings",
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:${context.packageName}")
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        height = 42.dp
                     )
                 }
             }
