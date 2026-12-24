@@ -1,0 +1,42 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="140"
+    android:viewportHeight="140">
+    <!-- Matte Charcoal Background -->
+    <path
+        android:fillColor="#18181F"
+        android:pathData="M0,0h140v140h-140z" />
+    <!-- Stubby Antenna -->
+    <path
+        android:fillColor="#FF5A36"
+        android:pathData="M50,18 L50,18 A6,6 0 0,1 56,24 L56,40 A6,6 0 0,1 50,46 L50,46 A6,6 0 0,1 44,40 L44,24 A6,6 0 0,1 50,18 Z" />
+    <!-- Amber Antenna Bobble -->
+    <path
+        android:fillColor="#FFB800"
+        android:pathData="M50,10 A8,8 0 1,1 49.99,10 Z" />
+    <!-- Chunky Walkie-Talkie Buddy Body -->
+    <path
+        android:fillColor="#FF5A36"
+        android:pathData="M56,38 L84,38 A26,26 0 0,1 110,64 L110,98 A26,26 0 0,1 84,124 L56,124 A26,26 0 0,1 30,98 L30,64 A26,26 0 0,1 56,38 Z" />
+    <!-- Left White Eye -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56,57 A11,15 0 1,1 55.99,57 Z" />
+    <!-- Right White Eye -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M86,57 A11,15 0 1,1 85.99,57 Z" />
+    <!-- Left Pupil -->
+    <path
+        android:fillColor="#18181F"
+        android:pathData="M59,68 A5,5 0 1,1 58.99,68 Z" />
+    <!-- Right Pupil -->
+    <path
+        android:fillColor="#18181F"
+        android:pathData="M89,68 A5,5 0 1,1 88.99,68 Z" />
+    <!-- Speaker Grill Smile -->
+    <path
+        android:fillColor="#18181F"
+        android:pathData="M56,99 L84,99 A4,4 0 0,1 88,103 L88,103 A4,4 0 0,1 84,107 L56,107 A4,4 0 0,1 52,103 L52,103 A4,4 0 0,1 56,99 Z" />
+</vector>
