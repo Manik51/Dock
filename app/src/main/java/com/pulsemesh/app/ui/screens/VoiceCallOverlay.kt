@@ -26,19 +26,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.pulsemesh.app.model.MeshPeer
+import com.pulsemesh.app.service.BlipForegroundService
 import com.pulsemesh.app.ui.components.HairlineWaveform
 import com.pulsemesh.app.ui.components.LiquidGlassBackdrop
 import com.pulsemesh.app.ui.components.LiquidGlassCard
@@ -49,7 +51,6 @@ import com.pulsemesh.app.ui.theme.PulseTelemetryType
 import com.pulsemesh.app.ui.theme.PulseTypography
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
-import kotlin.random.Random
 
 @Composable
 fun VoiceCallOverlay(
@@ -58,12 +59,14 @@ fun VoiceCallOverlay(
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var elapsedSec by remember { mutableIntStateOf(134) }
+    val scope = rememberCoroutineScope()
+    val audio = BlipForegroundService.audioEngine
+    val mesh = BlipForegroundService.meshManager
+
+    var elapsedSec by remember { mutableIntStateOf(0) }
     var isMuted by remember { mutableStateOf(false) }
-    var isSpeaker by remember { mutableStateOf(isDropIn) }
-    var liveLevels by remember {
-        mutableStateOf(List(36) { 0.15f + Random.nextFloat() * 0.7f })
-    }
+    var isSpeaker by remember { mutableStateOf(true) }
+    var liveLevels by remember { mutableStateOf(List(36) { 0.12f }) }
 
     val infinite = rememberInfiniteTransition(label = "callAura")
     val auraPulse by infinite.animateFloat(
@@ -76,21 +79,47 @@ fun VoiceCallOverlay(
         label = "auraPulse"
     )
 
-    LaunchedEffect(Unit) {
+    // Real offline call audio: capture the mic, stream VOICE frames to connected peers
+    // and play the frames they send back. Everything stops when the call closes.
+    DisposableEffect(peer.id) {
+        audio?.activeCall = true
+        audio?.isMuted = false
+        audio?.loudspeakerAllowed = true
+        audio?.setSpeakerphone(true)
+        audio?.startTransmitting(scope) { b64 ->
+            mesh?.broadcastPacket("VOICE", b64)
+        }
+        onDispose {
+            audio?.stopTransmitting()
+            audio?.exitCallAudio()
+        }
+    }
+
+    LaunchedEffect(isMuted) {
+        audio?.isMuted = isMuted
+    }
+
+    LaunchedEffect(isSpeaker) {
+        audio?.setSpeakerphone(isSpeaker)
+    }
+
+    LaunchedEffect(peer.id) {
         while (true) {
             delay(1000)
             elapsedSec += 1
         }
     }
 
+    // Live waveform driven by the real microphone loudness
     LaunchedEffect(isMuted) {
         while (true) {
             delay(90)
-            liveLevels = if (isMuted) {
-                List(36) { 0.08f }
+            val level = if (isMuted) {
+                0.08f
             } else {
-                List(36) { 0.12f + Random.nextFloat() * 0.82f }
+                (0.12f + (audio?.lastLevel ?: 0f) * 0.82f).coerceIn(0.1f, 0.95f)
             }
+            liveLevels = liveLevels.drop(1) + level
         }
     }
 
@@ -132,7 +161,7 @@ fun VoiceCallOverlay(
                         StatusDot(color = PulseColors.SignalGreen, size = 6.dp, pulsing = true)
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Clear",
+                            text = if (mesh?.hasConnectedPeer() == true) "Connected" else "Waiting",
                             style = PulseTelemetryType.Badge,
                             color = PulseColors.TextPrimary
                         )
@@ -191,13 +220,17 @@ fun VoiceCallOverlay(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "${peer.distanceMeters.roundToInt()}m away · ${if (peer.hopCount == 1) "Direct connection" else "Via friend"}",
+                    text = if (peer.hasPosition) {
+                        "${peer.distanceMeters.roundToInt()}m away · Direct connection"
+                    } else {
+                        "Direct connection · GPS pending"
+                    },
                     style = PulseTelemetryType.MetaStrip,
                     color = PulseColors.IceCyan
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "HD Offline Audio  ·  Private & Encrypted",
+                    text = "Offline Audio  ·  Direct device link",
                     style = PulseTelemetryType.Badge,
                     color = PulseColors.TextSecondary
                 )
