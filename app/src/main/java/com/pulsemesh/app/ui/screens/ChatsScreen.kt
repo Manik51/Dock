@@ -101,12 +101,13 @@ fun ChatsScreen(
     activeThreadId: String?,
     onOpenThread: (String?) -> Unit,
     onSendMessage: (threadId: String, text: String) -> Unit,
-    onSendVoiceNote: (threadId: String, durationSec: Int) -> Unit,
+    onSendVoiceNote: (threadId: String, file: java.io.File, durationSec: Int) -> Unit,
     onToggleJoinRoom: (roomId: String) -> Unit,
     onCallPeer: (MeshPeer) -> Unit,
     onBuzzPeer: (MeshPeer) -> Unit,
     onOpenSettings: () -> Unit,
     onFindFriends: () -> Unit = {},
+    onNotice: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var subTab by remember { mutableStateOf(ChatsSubTab.CHATS) }
@@ -232,7 +233,7 @@ fun ChatsScreen(
                 }
             }
         } else {
-            val peer = peers.firstOrNull { it.id == thread.peerId } ?: MeshPeer(
+            val peer = peers.firstOrNull { it.fullName == thread.peerName || it.id == thread.peerId } ?: MeshPeer(
                 id = thread.peerId,
                 callsign = thread.callsign,
                 fullName = thread.peerName,
@@ -252,7 +253,8 @@ fun ChatsScreen(
                 onCall = { onCallPeer(peer) },
                 onBuzz = { onBuzzPeer(peer) },
                 onSendMessage = { text -> onSendMessage(thread.peerId, text) },
-                onSendVoiceNote = { dur -> onSendVoiceNote(thread.peerId, dur) }
+                onSendVoiceNote = { file, dur -> onSendVoiceNote(thread.peerId, file, dur) },
+                onNotice = onNotice
             )
         }
     }
@@ -451,17 +453,18 @@ private fun ConversationView(
     onCall: () -> Unit,
     onBuzz: () -> Unit,
     onSendMessage: (String) -> Unit,
-    onSendVoiceNote: (Int) -> Unit
+    onSendVoiceNote: (java.io.File, Int) -> Unit,
+    onNotice: (String) -> Unit = {}
 ) {
     var draft by remember { mutableStateOf("") }
     var isRecording by remember { mutableStateOf(false) }
     var showAttachTray by remember { mutableStateOf(false) }
-    var friendTyping by remember { mutableStateOf(true) }
     var playingMessageId by remember { mutableStateOf<String?>(null) }
     var playbackProgress by remember { mutableFloatStateOf(0f) }
 
     val listState = rememberLazyListState()
     val context = LocalContext.current
+    val audioEngine = com.pulsemesh.app.service.BlipForegroundService.audioEngine
 
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -479,38 +482,54 @@ private fun ConversationView(
             }
             val maxBytes = 25L * 1024L * 1024L
             if (sizeBytes > maxBytes) {
-                onSendMessage("File too large ($fileName > 25 MB limit)")
+                onNotice("File too large ($fileName > 25 MB limit)")
+            } else if (sizeBytes <= 0L) {
+                onNotice("Could not read file size")
             } else {
                 val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                if (pfd != null) {
+                val sent = if (pfd != null) {
                     com.pulsemesh.app.service.BlipForegroundService.meshManager
-                        ?.sendMediaFile(pfd, fileName, sizeBytes)
+                        ?.sendMediaFile(pfd, fileName, sizeBytes) == true
+                } else false
+                if (sent) {
+                    val mb = String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024f * 1024f))
+                    onSendMessage("[FILE] $fileName ($mb)")
+                } else {
+                    onNotice("File not sent. Connect a nearby friend first.")
                 }
-                val mb = String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024f * 1024f))
-                onSendMessage("[FILE] $fileName ($mb)")
             }
         }
     }
 
     LaunchedEffect(thread.messages.size) {
         if (thread.messages.isNotEmpty()) {
-            listState.animateScrollToItem(thread.messages.lastIndex)
-        }
-        if (thread.messages.lastOrNull()?.senderId == MockMeshData.ownCallsign) {
-            friendTyping = true
-            delay(2600)
-            friendTyping = false
+            listState.animateScrollToItem(thread.messages.size)
         }
     }
 
     LaunchedEffect(playingMessageId) {
-        if (playingMessageId != null) {
+        val id = playingMessageId
+        val msg = thread.messages.firstOrNull { it.id == id }
+        if (id != null && msg != null) {
+            val dur = (msg.voiceDurationSec ?: 1).coerceAtLeast(1)
             playbackProgress = 0f
-            while (playingMessageId != null && playbackProgress < 1f) {
-                delay(120)
-                playbackProgress += 0.05f
+            val path = msg.voiceFilePath
+            if (path != null) {
+                val file = java.io.File(path)
+                if (file.exists()) {
+                    audioEngine?.playAudioFile(file)
+                } else {
+                    onNotice("Voice file is missing on this phone")
+                    playingMessageId = null
+                    return@LaunchedEffect
+                }
             }
-            playingMessageId = null
+            while (playingMessageId == id && playbackProgress < 1f) {
+                delay(100)
+                playbackProgress += 0.1f / dur
+            }
+            audioEngine?.stopPlayback()
+            if (playingMessageId == id) playingMessageId = null
             playbackProgress = 0f
         }
     }
@@ -565,7 +584,7 @@ private fun ConversationView(
                             StatusDot(color = PulseColors.SignalGreen, size = 5.dp, pulsing = true)
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = "${peer.distanceMeters.roundToInt()}m away · Private",
+                                text = if (peer.hasPosition) "${peer.distanceMeters.roundToInt()}m away · Private" else "Direct · Private",
                                 style = PulseTelemetryType.Badge,
                                 color = PulseColors.TextSecondary,
                                 maxLines = 1,
@@ -621,14 +640,10 @@ private fun ConversationView(
                         isPlaying = playingMessageId == msg.id,
                         playProgress = if (playingMessageId == msg.id) playbackProgress else 0f,
                         onTogglePlay = {
+                            audioEngine?.stopPlayback()
                             playingMessageId = if (playingMessageId == msg.id) null else msg.id
                         }
                     )
-                }
-            }
-            if (friendTyping) {
-                item(key = "typing_indicator") {
-                    TypingIndicatorBubble(peerName = thread.peerName)
                 }
             }
         }
@@ -665,8 +680,11 @@ private fun ConversationView(
                         onClick = {
                             showAttachTray = false
                             val fix = com.pulsemesh.app.service.BlipForegroundService.gpsTracker?.fix?.value
-                            val coords = fix?.formattedCoords() ?: "22.8336° N, 88.6341° E"
-                            onSendMessage("[LIVE GPS] $coords")
+                            if (fix != null && fix.hasRealFix) {
+                                onSendMessage("[LIVE GPS] ${fix.formattedCoords()}")
+                            } else {
+                                onNotice("GPS location not ready yet")
+                            }
                         },
                         modifier = Modifier.weight(1f),
                         height = 38.dp,
@@ -753,10 +771,22 @@ private fun ConversationView(
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onPress = {
-                                    isRecording = true
-                                    tryAwaitRelease()
-                                    isRecording = false
-                                    onSendVoiceNote(6)
+                                    val audio = com.pulsemesh.app.service.BlipForegroundService.audioEngine
+                                    val started = audio?.startVoiceNoteRecording() == true
+                                    if (started) {
+                                        isRecording = true
+                                        tryAwaitRelease()
+                                        isRecording = false
+                                        val result = audio?.stopVoiceNoteRecording()
+                                        if (result != null) {
+                                            val (file, dur) = result
+                                            onSendVoiceNote(file, dur)
+                                        } else {
+                                            onNotice("Voice note too short")
+                                        }
+                                    } else {
+                                        onNotice("Microphone not available")
+                                    }
                                 }
                             )
                         },
@@ -894,7 +924,7 @@ private fun MessageBubble(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = if (isOutgoing) "${message.timestamp} · Delivered" else message.timestamp,
+            text = if (isOutgoing) "${message.timestamp} · ${message.deliveryState}" else message.timestamp,
             style = PulseTelemetryType.Badge,
             color = PulseColors.TextMuted
         )
