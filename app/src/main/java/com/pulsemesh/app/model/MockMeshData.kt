@@ -19,7 +19,8 @@ data class MeshPeer(
     val latitude: Double = 22.8336,
     val longitude: Double = 88.6341,
     val keyFingerprint: String,
-    val isOnline: Boolean = true
+    val isOnline: Boolean = true,
+    val hasPosition: Boolean = false
 )
 
 @Immutable
@@ -30,7 +31,8 @@ data class ChatMessage(
     val voiceDurationSec: Int? = null,
     val voiceWaveform: List<Float> = emptyList(),
     val timestamp: String,
-    val deliveryState: String // e.g. "CRYPT -> HOP 1 -> ACK 18ms"
+    val deliveryState: String, // e.g. "Delivered", "Sending...", "Received"
+    val voiceFilePath: String? = null
 )
 
 @Immutable

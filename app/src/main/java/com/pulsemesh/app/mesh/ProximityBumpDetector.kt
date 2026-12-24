@@ -42,7 +42,13 @@ class ProximityBumpDetector(private val context: Context) {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val rssi = result.rssi
             val now = System.currentTimeMillis()
-            if (rssi >= BUMP_RSSI_THRESHOLD && (now - lastBumpAt) > COOLDOWN_MS) {
+            val deviceName = runCatching {
+                result.scanRecord?.deviceName ?: result.device?.name
+            }.getOrNull()
+            // Only react to other Dock phones, not to headphones or other BLE gadgets.
+            val isDockPeer = deviceName != null &&
+                (deviceName.contains("Dock", ignoreCase = true) || deviceName.contains("BLIP", ignoreCase = true))
+            if (isDockPeer && rssi >= BUMP_RSSI_THRESHOLD && (now - lastBumpAt) > COOLDOWN_MS) {
                 lastBumpAt = now
                 triggerHaptic()
                 _bumpEvents.tryEmit(

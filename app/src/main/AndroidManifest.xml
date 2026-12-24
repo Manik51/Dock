@@ -26,15 +26,11 @@
     <!-- Offline Voice & Loudspeaker -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Camera is only requested in-app when scanning a friend QR -->
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Device Sensors & Media (Images, Audio, Video up to 25 MB) -->
-    <uses-permission android:name="android.permission.BODY_SENSORS" />
-    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- Vibration for ring / SOS alerts -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Always-On Background Mesh Service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

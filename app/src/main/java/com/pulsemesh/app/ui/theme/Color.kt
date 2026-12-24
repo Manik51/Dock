@@ -48,4 +48,7 @@ object PulseColors {
 
     /** System Green strictly for Connected / Sent (#30D158). */
     val SignalGreen = Color(0xFF30D158)
+
+    /** Warm amber for warnings (#FBBF24). */
+    val Amber = Color(0xFFFBBF24)
 }
