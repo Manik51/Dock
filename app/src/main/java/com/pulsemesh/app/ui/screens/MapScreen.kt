@@ -256,8 +256,9 @@ fun MapScreen(
             }
             mapView.overlays.add(accuracyCircle)
 
-            // Mesh Link Lines to Connected Friends
+            // Mesh Link Lines to Connected Friends with a real GPS position
             peers.forEach { peer ->
+                if (!peer.hasPosition) return@forEach
                 val linkLine = org.osmdroid.views.overlay.Polyline(mapView).apply {
                     setPoints(listOf(myPoint, GeoPoint(peer.latitude, peer.longitude)))
                     outlinePaint.color = android.graphics.Color.argb(190, 48, 209, 88)
@@ -276,8 +277,9 @@ fun MapScreen(
             mapView.overlays.add(youMarker)
         }
 
-        // Connected Nearby Friends Markers
+        // Connected Nearby Friends Markers (only with a real GPS position)
         peers.forEach { peer ->
+            if (!peer.hasPosition) return@forEach
             val m = Marker(mapView).apply {
                 position = GeoPoint(peer.latitude, peer.longitude)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
@@ -491,12 +493,16 @@ fun MapScreen(
                     ) {
                         Column {
                             Text(
-                                text = "${selectedPeer.fullName} · ${selectedPeer.distanceMeters.roundToInt()}m",
+                                text = if (selectedPeer.hasPosition) {
+                                    "${selectedPeer.fullName} · ${selectedPeer.distanceMeters.roundToInt()}m"
+                                } else {
+                                    selectedPeer.fullName
+                                },
                                 style = PulseTypography.titleSmall,
                                 color = Color.White
                             )
                             Text(
-                                text = "Hold mic to speak live on speaker",
+                                text = if (selectedPeer.hasPosition) "Hold mic to speak live on speaker" else "Connected · waiting for friend's GPS",
                                 style = PulseTelemetryType.Badge,
                                 color = PulseColors.TextSecondary
                             )

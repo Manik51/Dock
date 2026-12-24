@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import com.pulsemesh.app.location.GpsFix
 import com.pulsemesh.app.model.MeshPeer
 import com.pulsemesh.app.ui.components.HairlineHorizontalDivider
 import com.pulsemesh.app.ui.components.HairlineVerticalDivider
@@ -51,6 +52,7 @@ fun SosScreen(
     isSosArmed: Boolean,
     onSetSosArmed: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
+    gpsFix: GpsFix = GpsFix(),
     modifier: Modifier = Modifier
 ) {
     var holdProgress by remember { mutableFloatStateOf(0f) }
@@ -111,15 +113,15 @@ fun SosScreen(
                     Row(modifier = Modifier.fillMaxWidth().height(74.dp)) {
                         TelemetryCell(
                             label = "CONNECTION",
-                            value = "Direct Wi-Fi",
-                            subValue = "Bluetooth Active",
+                            value = if (peers.isNotEmpty()) "${peers.size} friend online" else "Scanning",
+                            subValue = "Bluetooth + Wi-Fi",
                             modifier = Modifier.weight(1f)
                         )
                         HairlineVerticalDivider()
                         TelemetryCell(
                             label = "REACH",
-                            value = "Up to 1.1 km",
-                            subValue = "4 Friend Hops",
+                            value = "4 friend hops",
+                            subValue = "Multi-hop relay",
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -127,8 +129,8 @@ fun SosScreen(
                     Row(modifier = Modifier.fillMaxWidth().height(74.dp)) {
                         TelemetryCell(
                             label = "YOUR LOCATION",
-                            value = "GPS Ready",
-                            subValue = "Accurate to 3m",
+                            value = if (gpsFix.hasRealFix) "GPS Ready" else "Locating...",
+                            subValue = if (gpsFix.hasRealFix) "±${gpsFix.accuracyMeters.toInt()}m accuracy" else "Turn GPS on",
                             modifier = Modifier.weight(1f)
                         )
                         HairlineVerticalDivider()
@@ -172,13 +174,13 @@ fun SosScreen(
                                 modifier = Modifier.weight(1.4f)
                             )
                             Text(
-                                text = "${peer.compassBearing} · ${peer.azimuthDeg.roundToInt()}°",
+                                text = if (peer.hasPosition) "${peer.compassBearing} · ${peer.azimuthDeg.roundToInt()}°" else "—",
                                 style = PulseTelemetryType.SpecValue,
                                 color = PulseColors.IceCyan,
                                 modifier = Modifier.weight(0.9f)
                             )
                             Text(
-                                text = "${peer.distanceMeters.roundToInt()}m away",
+                                text = if (peer.hasPosition) "${peer.distanceMeters.roundToInt()}m away" else "GPS pending",
                                 style = PulseTelemetryType.SpecValue,
                                 color = PulseColors.TextSecondary,
                                 modifier = Modifier.weight(0.8f)
